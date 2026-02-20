@@ -1,0 +1,338 @@
+---
+title: "Projeto Modelação Estocástica"
+author: "Grupo composto por: António Santos, Carolina Morgado, Diogo Nobre, 
+         Gonçalo Henriques, Inês Silva e José Alberto"
+date: "2025-12-09"
+output:
+  word_document: default
+  html_document: default
+---
+
+```{r setup, include=FALSE}
+knitr::opts_chunk$set(echo = TRUE)
+```
+
+```{r}
+# Bibliotecas
+library(simmer)
+library(simmer.plot)
+library(dplyr)
+library(stringr)
+```
+
+
+### Transformação das médias e desvios-padrão do serviço de cada cliente
+```{r}
+# Função que tranforma as médias e desvios-padrão em parâmetros de uma 
+# distribuição LogNormal
+log_param <- function(m, s) {
+  meanlog <- log(m^2 / sqrt(s^2 + m^2))
+  sdlog <- sqrt(log(1 + (s^2 / m^2)))
+  parametros <- c(meanlog, sdlog)
+  return(parametros)
+}
+
+(param_lev <- log_param(m = 4, s = 2))   # Tipo: Levantamento
+(param_comp <- log_param(m = 20, s = 8)) # Tipo: Compra
+(param_sub <- log_param(m = 15, s = 6))  # Tipo: Subscrição
+(param_rec <- log_param(m = 12, s = 7))  # Tipo: Reclamação
+```
+
+
+## C4: filas separadas para Vendas e Suporte/Facturação, sendo os levantamentos atendidos por qualquer colaborador disponível
+
+### Tipos de Trajetória com triagem (10h - 17h)
+```{r}
+# Trajetória de um cliente com o serviço de Levantamento
+# O temporizador de desistência começa antes da triagem
+# Se a fila de "vendas" for maior que 3, a triagem atende o serviço de levantamento 
+# Caso a fila seja inferior a 3, escolhe o recurso com a fila mais pequena
+traj_lev <- 
+  trajectory("Levantamento") %>%
+  renege_in(function() 8, out = trajectory("Cliente desistiu")) %>%
+  seize("triagem") %>%
+  branch(
+    option = function() {
+      if (get_queue_count(env, "vendas") > 3) 1 else 2
+      },
+    continue = c(FALSE, TRUE),
+
+    trajectory() %>%
+      renege_abort() %>%
+      timeout(function() 1 + rlnorm(1, meanlog = param_lev[1], sdlog = param_lev[2])) %>%
+      release("triagem"),
+
+    trajectory() %>%
+      timeout(function() 1) %>%
+      release("triagem")
+  ) %>%
+  simmer::select(c("vendas", "suporte"), policy = "shortest-queue") %>%
+  seize_selected() %>%
+  renege_abort() %>%
+  timeout(function() rlnorm(1, meanlog = param_lev[1], sdlog = param_lev[2])) %>%
+  release_selected()
+  
+# Trajetória de um cliente com o serviço de Compra 
+traj_comp <- 
+  trajectory("Compra") %>%
+  renege_in(function() 25, out = trajectory("Cliente desistiu")) %>%
+  seize("triagem") %>%
+  timeout(function() 1) %>%
+  release("triagem") %>%
+  seize("vendas", 1) %>%
+  renege_abort() %>%
+  timeout(function() rlnorm(1, meanlog = param_comp[1], sdlog = param_comp[2])) %>%
+  release("vendas", 1)
+
+# Trajetória de um cliente com o serviço de Subscrição/Alteração
+# O temporizador de desistência começa antes da triagem
+# Se a fila for maior que 3, a triagem atende o serviço de Subscrição/Alteração
+traj_sub <-
+  trajectory("Subscricao") %>%
+  renege_in(function() 20, out = trajectory("Cliente desistiu")) %>%
+  seize("triagem") %>%
+  branch(
+
+    option = function() {
+      if (get_queue_count(env, "vendas") > 3) 1 else 2
+      },
+    continue = c(FALSE, TRUE),
+
+    trajectory() %>%
+      renege_abort() %>%
+      timeout(function() 1 + rlnorm(1, meanlog = param_sub[1], sdlog = param_sub[2])) %>%
+      release("triagem"),
+
+    trajectory() %>%
+      timeout(function() 1) %>%
+      release("triagem")
+  ) %>%
+  seize("vendas") %>%
+  renege_abort() %>%
+  timeout(function() rlnorm(1, meanlog = param_sub[1], sdlog = param_sub[2])) %>%
+  release("vendas", 1)
+
+# Trajetória de um cliente com o serviço de Reclamação/Esclarecimento
+# O temporizador de desistência começa antes a triagem
+traj_rec <-
+  trajectory("Reclamacao") %>%
+  renege_in(function() 30, out = trajectory("Cliente desistiu")) %>%
+  seize("triagem") %>%
+  timeout(function() 1) %>%
+  release("triagem") %>%
+  seize("suporte", 1) %>%
+  renege_abort() %>%
+  timeout(function() rlnorm(1, meanlog = param_rec[1], sdlog = param_rec[2])) %>%
+  release("suporte", 1)
+```
+
+
+### Tipos de Trajetória sem triagem (17h-22h)
+```{r}
+# Trajetória de um cliente com o serviço de Levantamento
+# Escolhe o recurso com a fila mais pequena
+traj_lev_noite <- 
+  trajectory("Levantamento") %>%
+  renege_in(function() 8, out = trajectory("Cliente desistiu")) %>%
+  simmer::select(c("vendas", "suporte"), policy = "shortest-queue") %>%
+  seize_selected() %>%
+  renege_abort() %>%
+  timeout(function() rlnorm(1, meanlog = param_lev[1], sdlog = param_lev[2])) %>%
+  release_selected()
+
+# Trajetória de um cliente com o serviço de Compra 
+traj_comp_noite <- 
+  trajectory("Compra") %>%
+  renege_in(function() 25, out = trajectory("Cliente desistiu")) %>%
+  seize("vendas", 1) %>%
+  renege_abort() %>%
+  timeout(function() rlnorm(1, meanlog = param_comp[1], sdlog = param_comp[2])) %>%
+  release("vendas", 1)
+
+# Trajetória de um cliente com o serviço de Subscrição/Alteração
+traj_sub_noite <-
+  trajectory("Subscricao") %>%
+  renege_in(function() 20, out = trajectory("Cliente desistiu")) %>%
+  seize("vendas", 1) %>%
+  renege_abort() %>%
+  timeout(function() rlnorm(1, meanlog = param_sub[1], sdlog = param_sub[2])) %>%
+  release("vendas", 1)
+
+# Trajetória de um cliente com o serviço de Reclamação/Esclarecimento
+traj_rec_noite <-
+  trajectory("Reclamacao") %>%
+  renege_in(function() 30, out = trajectory("Cliente desistiu")) %>%
+  seize("suporte", 1) %>%
+  renege_abort() %>%
+  timeout(function() rlnorm(1, meanlog = param_rec[1], sdlog = param_rec[2])) %>%
+  release("suporte", 1)
+```
+
+
+### Características dos colaboradores de vendas e da triagem
+```{r}
+# Horários com diferentes capacidades das vendas
+vendas_capacity <- schedule(c(0, 180, 420), c(2, 3, 2))
+
+# Horários com o tamanho da fila da triagem
+triagem_queue <- schedule(c(0, 419), c(Inf, 0), period = 420)
+```
+
+
+### Simulação de 100 réplicas
+```{r}
+# Para replicar
+set.seed(2025)
+
+# Lista para guardar as réplicas
+envsC4 <- list()
+
+# Ciclo for para criar as réplicas
+# arrive = F -> os clientes não chegam no tempo inicial do from_to
+for (i in 1:100) {
+  env <- simmer("Loja de Telecomunicações") %>%
+    add_resource("vendas", capacity = vendas_capacity, queue_size = Inf) %>%
+    add_resource("suporte", capacity = 1) %>%
+    add_resource("triagem", capacity = 1, queue_size = triagem_queue) %>%
+  
+    add_generator("levantamento_manha", traj_lev, 
+                  from_to(0, 180, function() rexp(1, 0.15 * 18/60), arrive = F), priority = 1) %>%
+    add_generator("compra_manha", traj_comp, 
+                  from_to(0, 180, function() rexp(1, 0.35 * 18/60), arrive = F)) %>%
+    add_generator("subscricao_manha", traj_sub, 
+                  from_to(0, 180, function() rexp(1, 0.30 * 18/60), arrive = F)) %>%
+    add_generator("reclamacao_manha", traj_rec, 
+                  from_to(0, 180, function() rexp(1, 0.20 * 18/60), arrive = F)) %>%
+    
+    add_generator("levantamento_tarde", traj_lev, 
+                  from_to(180, 420, function() rexp(1, 0.15 * 32/60), arrive = F), priority = 1) %>%
+    add_generator("compra_tarde", traj_comp, 
+                  from_to(180, 420, function() rexp(1, 0.35 * 32/60), arrive = F)) %>%
+    add_generator("subscricao_tarde", traj_sub, 
+                  from_to(180, 420, function() rexp(1, 0.30 * 32/60), arrive = F)) %>%
+    add_generator("reclamacao_tarde", traj_rec, 
+                  from_to(180, 420, function() rexp(1, 0.20 * 32/60), arrive = F)) %>%
+    
+    add_generator("levantamento_noite", traj_lev_noite, 
+                  from_to(420, 720, function() rexp(1, 0.15 * 25/60), arrive = F), priority = 1) %>%
+    add_generator("compra_noite", traj_comp_noite, 
+                  from_to(420, 720, function() rexp(1, 0.35 * 25/60), arrive = F)) %>%
+    add_generator("subscricao_noite", traj_sub_noite, 
+                  from_to(420, 720, function() rexp(1, 0.30 * 25/60), arrive = F)) %>%
+    add_generator("reclamacao_noite", traj_rec_noite, 
+                  from_to(420, 720, function() rexp(1, 0.20 * 25/60), arrive = F))
+  
+  env %>%  run(720)
+  
+  envsC4[[i]] <- env
+}
+```
+
+
+### Preparação dos dados para estatísticas e gráficos
+```{r}
+# Guarda as chegadas dos clientes que finalizaram o serviço ou desistiram
+arrivalsC4 <- get_mon_arrivals(envsC4)
+
+# Guarda todas as alterações dos recursos
+resourcesC4 <- get_mon_resources(envsC4)
+```
+
+
+```{r}
+# renomear os tipos para o serviço do cliente (o mesmo para o dia inteiro)
+arrivalsC4 <- arrivalsC4 %>%
+  mutate(
+    name = case_when(
+      str_detect(name, "levantamento") ~ "levantamento",
+      str_detect(name, "compra") ~ "compra",
+      str_detect(name, "subscricao") ~ "subscricao",
+      str_detect(name, "reclamacao") ~ "reclamacao",
+      TRUE ~ name
+    )
+  )
+  
+# Calcular o tempo total dos clientes e de espera
+arrivalsC4 <- arrivalsC4 %>%
+  mutate(
+    tempo_total = end_time - start_time,
+    tempo_espera = tempo_total - activity_time
+  )
+```
+
+
+### Tabelas
+```{r}
+# Tabela com as estatísticas gerais dos clientes 
+tabela_geral_C4 <- arrivalsC4 %>%
+  summarise(
+    total_clientes = n(),
+    total_atendidos = sum(finished),
+    total_desistentes = sum(!finished),
+    taxa_desistencia = total_desistentes / total_clientes,
+    espera_media = mean(tempo_espera, na.rm = TRUE),
+    espera_max = max(tempo_espera, na.rm = TRUE)
+  )
+
+# Tabela com as estatísticas por tipo de serviço do cliente
+tabela_por_tipo_C4 <- arrivalsC4 %>%
+  group_by(name) %>%
+  summarise(
+    total_clientes = n(),
+    total_atendidos = sum(finished),
+    total_desistentes = sum(!finished),
+    taxa_desistencia = total_desistentes / total_clientes,
+    espera_media = mean(tempo_espera, na.rm = TRUE),
+    espera_max = max(tempo_espera, na.rm = TRUE),
+    servico_medio = mean(activity_time[finished], na.rm = TRUE),
+    servico_max = max(activity_time, na.rm = TRUE)
+  )
+
+# Mostra as tabelas
+tabela_geral_C4
+tabela_por_tipo_C4
+```
+
+
+```{r}
+# Calcular Taxa de utilização
+resourcesC4 <- resourcesC4 %>%
+  mutate(
+    utilization = server / capacity)
+
+# Calcular a taxa de ocupação para cada recurso por período
+calcular_ocupacao_periodo <- function(df, inicio, fim) {
+  df %>%
+    filter(time >= inicio, time < fim, resource %in% c("vendas", "suporte", "triagem")) %>%
+    group_by(resource) %>%
+    summarise(
+      ocupacao_media = mean(utilization, na.rm = TRUE),
+      ociosidade = 1 - ocupacao_media
+    ) %>%
+    mutate(
+      periodo = paste0(inicio, "-", fim))}
+
+# Calcular por cada período
+ocup_1 <- calcular_ocupacao_periodo(resourcesC4, 0, 180)
+ocup_2 <- calcular_ocupacao_periodo(resourcesC4, 180, 420)
+ocup_3 <- calcular_ocupacao_periodo(resourcesC4, 420, 720)
+
+# Tabela completa
+tabela_ocupacao_C4 <- bind_rows(ocup_1, ocup_2, ocup_3)
+
+# Mostra a tabela
+tabela_ocupacao_C4
+```
+
+
+### Gráficos
+```{r}
+# Gráfico de taxa de utilização dos recursos
+plot(get_mon_resources(envsC4), metric = "utilization")
+
+# Gráfico com o número de recursos ocupados ao longo do dia (1 réplica apenas)
+plot(get_mon_resources(envsC4[[1]]), metric = "usage", items = "server", steps=TRUE)
+
+# Gráfico do tempo de espera ao longo do dia
+plot(get_mon_arrivals(envsC4[[1]]), metric = "waiting_time")
+```
